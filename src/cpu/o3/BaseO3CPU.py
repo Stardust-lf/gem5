@@ -149,6 +149,18 @@ class BaseO3CPU(BaseCPU):
         "Should dependency violations be checked for "
         "loads & stores or just stores",
     )
+
+    # LSQ CAM fault injection parameters
+    lsqFaultRate = Param.Float(
+        0.0, "Per-comparison bit-flip probability in SQ forwarding CAM"
+    )
+    lsqProtectionMode = Param.Unsigned(
+        0, "SQ CAM protection: 0=none, 1=2x-scan, 2=10x-scan"
+    )
+    lsqFaultSeed = Param.Unsigned(42, "RNG seed for LSQ fault injection")
+    sqCAMLatency = Param.Unsigned(
+        0, "Extra cycles for SQ CAM match on ALL forwarding events"
+    )
     store_set_clear_period = Param.Unsigned(
         250000,
         "Number of load/store insts before the dep predictor "

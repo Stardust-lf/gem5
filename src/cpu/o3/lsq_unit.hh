@@ -47,6 +47,7 @@
 #include <map>
 #include <memory>
 #include <queue>
+#include <random>
 
 #include "arch/generic/debugfaults.hh"
 #include "arch/generic/vec_reg.hh"
@@ -519,6 +520,20 @@ class LSQUnit
     /** Flag for memory model. */
     bool needsTSO;
 
+    // ---- LSQ CAM fault injection ----
+    /** Per-comparison bit-flip probability (0 = disabled). */
+    double lsqFaultRate;
+    /** Protection mode: 0=none, 1=2x-scan, 2=10x-scan. */
+    unsigned lsqProtectionMode;
+    /** RNG for fault injection. */
+    std::mt19937_64 lsqFaultRng;
+    /** Uniform distribution [0,1) for fault probability. */
+    std::uniform_real_distribution<double> lsqFaultDist;
+    /** Uniform distribution for selecting which bit to flip (0..63). */
+    std::uniform_int_distribution<int> lsqBitDist;
+    /** Extra cycles added to ALL SQ CAM forwarding events. */
+    unsigned sqCAMLatency;
+
   protected:
     // Will also need how many read/write ports the Dcache has.  Or keep track
     // of that in stage that is one level up, and only call executeLoad/Store
@@ -548,6 +563,18 @@ class LSQUnit
 
         /** Number of times the LSQ is blocked due to the cache. */
         statistics::Scalar blockedByCache;
+
+        // ---- LSQ CAM fault injection stats ----
+        /** Total SQ comparisons where a fault was injected. */
+        statistics::Scalar lsqFaultInjections;
+        /** Forwarding missed due to injected bit-flip (baseline SDC). */
+        statistics::Scalar lsqFwdMissedByFault;
+        /** Missed forwarding recovered by multi-scan protection. */
+        statistics::Scalar lsqFwdRecovered;
+        /** Forwarding missed with too many bit-flips for protection. */
+        statistics::Scalar lsqFwdUnrecoverable;
+        /** Total extra CAM scan cycles from protection (no-match path). */
+        statistics::Scalar lsqProtOverheadCycles;
 
         /** Distribution of cycle latency between the first time a load
          * is issued and its completion */

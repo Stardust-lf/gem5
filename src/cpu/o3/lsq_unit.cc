@@ -217,6 +217,19 @@ LSQUnit::init(CPU *cpu_ptr, IEW *iew_ptr, const BaseO3CPUParams &params,
     checkLoads = params.LSQCheckLoads;
     needsTSO = params.needsTSO;
 
+    // LSQ CAM fault injection init
+    lsqFaultRate = params.lsqFaultRate;
+    lsqProtectionMode = params.lsqProtectionMode;
+    sqCAMLatency = params.sqCAMLatency;
+    lsqFaultRng.seed(params.lsqFaultSeed + id);
+    lsqFaultDist = std::uniform_real_distribution<double>(0.0, 1.0);
+    lsqBitDist = std::uniform_int_distribution<int>(0, 63);
+    if (lsqFaultRate > 0) {
+        DPRINTF(LSQUnit, "LSQ fault injection enabled: rate=%e, mode=%u, "
+                "seed=%lu\n", lsqFaultRate, lsqProtectionMode,
+                params.lsqFaultSeed + id);
+    }
+
     resetState();
 }
 
@@ -268,6 +281,16 @@ LSQUnit::LSQUnitStats::LSQUnitStats(statistics::Group *parent)
       ADD_STAT(blockedByCache, statistics::units::Count::get(),
                "Number of times an access to memory failed due to the cache "
                "being blocked"),
+      ADD_STAT(lsqFaultInjections, statistics::units::Count::get(),
+               "Number of SQ CAM comparisons with injected bit-flip"),
+      ADD_STAT(lsqFwdMissedByFault, statistics::units::Count::get(),
+               "Forwarding missed due to injected bit-flip (baseline SDC)"),
+      ADD_STAT(lsqFwdRecovered, statistics::units::Count::get(),
+               "Missed forwarding recovered by multi-scan protection"),
+      ADD_STAT(lsqFwdUnrecoverable, statistics::units::Count::get(),
+               "Forwarding missed with too many bit-flips for protection to recover"),
+      ADD_STAT(lsqProtOverheadCycles, statistics::units::Cycle::get(),
+               "Extra CAM scan cycles from protection on no-match loads"),
       ADD_STAT(loadToUse, statistics::units::Cycle::get(),
                "Distribution of cycle latency between the "
                "first time a load is issued and its completion"),
@@ -1408,6 +1431,13 @@ LSQUnit::read(LSQRequest *request, ssize_t load_idx)
     // Check the SQ for any previous stores that might lead to forwarding
     auto store_it = load_inst->sqIt;
     assert (store_it >= storeWBIt);
+
+    // ---- LSQ CAM protection overhead tracking ----
+    // Plan B: extra scans only when first scan finds no match.
+    // Track whether the first scan (possibly faulted) found a forward.
+    // If not, protection mode adds N-1 extra CAM query cycles.
+    bool firstScanFoundFwd = false;
+
     // End once we've reached the top of the LSQ
     while (store_it != storeWBIt && !load_inst->isDataPrefetch()) {
         // Move the index to one younger
@@ -1430,6 +1460,26 @@ LSQUnit::read(LSQRequest *request, ssize_t load_idx)
             auto req_e = req_s + request->mainReq()->getSize();
             auto st_s = store_it->instruction()->effAddr;
             auto st_e = st_s + store_size;
+
+            // ---- LSQ CAM fault injection (per-bit BER model) ----
+            // Each of the 64 address bits independently flips with
+            // probability lsqFaultRate (same model as STLT experiment).
+            bool faultInjectedThisComp = false;
+            Addr st_s_orig = st_s;  // save for recovery
+            int nBitsFlipped = 0;
+            if (lsqFaultRate > 0) {
+                for (int bit = 0; bit < 64; ++bit) {
+                    if (lsqFaultDist(lsqFaultRng) < lsqFaultRate) {
+                        st_s ^= (Addr(1) << bit);
+                        ++nBitsFlipped;
+                    }
+                }
+                if (nBitsFlipped > 0) {
+                    st_e = st_s + store_size;  // recompute
+                    faultInjectedThisComp = true;
+                    ++stats.lsqFaultInjections;
+                }
+            }
 
             bool store_has_lower_limit = req_s >= st_s;
             bool store_has_upper_limit = req_e <= st_e;
@@ -1471,6 +1521,36 @@ LSQUnit::read(LSQRequest *request, ssize_t load_idx)
                 coverage = AddrRangeCoverage::PartialAddrRangeCoverage;
             }
 
+            // ---- LSQ CAM fault injection: false hit detection ----
+            // If a fault was injected and the comparison now shows a match
+            // (Full or Partial), verify with the original address. If the
+            // original address does NOT match, this is a "false hit" — the
+            // bit-flip made a non-matching store appear to match. In
+            // protection mode, discard the false hit and continue scanning.
+            if (faultInjectedThisComp &&
+                coverage != AddrRangeCoverage::NoAddrRangeCoverage &&
+                lsqProtectionMode > 0) {
+                bool orig_lower = req_s >= st_s_orig;
+                bool orig_upper = req_e <= (st_s_orig + store_size);
+                // Check if original address would NOT have matched fully
+                if (!(orig_lower && orig_upper &&
+                      !store_it->instruction()->isAtomic() &&
+                      !request->mainReq()->isLLSC())) {
+                    // False hit detected — skip this store entry
+                    coverage = AddrRangeCoverage::NoAddrRangeCoverage;
+                    DPRINTF(LSQUnit, "LSQ fault: false hit detected and "
+                            "blocked at store idx %i\n", store_it._idx);
+                }
+            }
+
+            // Mark if we found the forward on the first scan (before
+            // any recovery). The goto from false-miss recovery does NOT
+            // set this flag, so fwdLatency will include extra scan cost.
+            if (coverage != AddrRangeCoverage::NoAddrRangeCoverage) {
+                firstScanFoundFwd = true;
+            }
+
+            do_forwarding:
             if (coverage == AddrRangeCoverage::FullAddrRangeCoverage) {
                 // Get shift amount for offset into the store's data.
                 int shift_amt = request->mainReq()->getVaddr() -
@@ -1540,10 +1620,16 @@ LSQUnit::read(LSQRequest *request, ssize_t load_idx)
                 WritebackEvent *wb = new WritebackEvent(load_inst, data_pkt,
                         this);
 
-                // We'll say this has a 1 cycle load-store forwarding latency
-                // for now.
-                // @todo: Need to make this a parameter.
-                cpu->schedule(wb, curTick());
+                // Store-to-load forwarding latency.
+                // sqCAMLatency: extra cycles for ALL forwarding (models
+                // multi-cycle CAM match for protection schemes).
+                // Protection mode: additional recovery scans on false miss.
+                Tick fwdLatency = cpu->clockPeriod() * sqCAMLatency;
+                if (!firstScanFoundFwd && lsqProtectionMode > 0) {
+                    unsigned extraScans = (lsqProtectionMode == 1) ? 1 : 9;
+                    fwdLatency += cpu->clockPeriod() * extraScans;
+                }
+                cpu->schedule(wb, curTick() + fwdLatency);
 
                 // Don't need to do anything special for split loads.
                 ++stats.forwLoads;
@@ -1587,7 +1673,66 @@ LSQUnit::read(LSQRequest *request, ssize_t load_idx)
                 load_entry.setRequest(nullptr);
                 return NoFault;
             }
+
+            // ---- LSQ CAM fault injection: false miss detection ----
+            // If we injected a fault and ended up with NoAddrRangeCoverage,
+            // check if the original (unfaulted) address would have matched.
+            // This detects a "false miss" — the CAM error caused the SQ
+            // to skip a store that should have forwarded data to this load.
+            if (faultInjectedThisComp &&
+                coverage == AddrRangeCoverage::NoAddrRangeCoverage) {
+                // Re-check with original address
+                bool orig_lower = req_s >= st_s_orig;
+                bool orig_upper = req_e <= (st_s_orig + store_size);
+                if (orig_lower && orig_upper &&
+                    !store_it->instruction()->isAtomic() &&
+                    !request->mainReq()->isLLSC()) {
+                    // This is a false miss — baseline would cause SDC
+                    ++stats.lsqFwdMissedByFault;
+
+                    if (lsqProtectionMode > 0) {
+                        // Multi-scan recovery with per-bit tolerance:
+                        //   mode 1 (Ours-2):  +1 scan, tolerates ≤1 bit flip
+                        //   mode 2 (Ours-10): +9 scans, tolerates ≤2 bit flips
+                        unsigned maxTolerated =
+                            (lsqProtectionMode == 1) ? 1 : 2;
+
+                        if (nBitsFlipped <= (int)maxTolerated) {
+                            ++stats.lsqFwdRecovered;
+
+                            // Restore original address and redo coverage
+                            st_s = st_s_orig;
+                            st_e = st_s + store_size;
+                            store_has_lower_limit = req_s >= st_s;
+                            store_has_upper_limit = req_e <= st_e;
+
+                            // Now it's a full match — do the forwarding
+                            const auto& store_req_r =
+                                store_it->request()->mainReq();
+                            coverage = store_req_r->isMasked() ?
+                                AddrRangeCoverage::PartialAddrRangeCoverage :
+                                AddrRangeCoverage::FullAddrRangeCoverage;
+
+                            // Jump to forwarding path
+                            goto do_forwarding;
+                        } else {
+                            // Too many bit flips — cannot recover
+                            ++stats.lsqFwdUnrecoverable;
+                        }
+                    }
+                    // else: mode 0 (no protection), SDC counted, continue
+                }
+            }
         }
+    }
+
+    // ---- LSQ CAM protection: no-forward overhead tracking ----
+    // Plan B: first scan found no match → protection did N-1 extra scans
+    // that also found no match. Track the wasted overhead as a stat.
+    // Actual timing impact is minimal (N-1 cycles << cache latency).
+    if (!firstScanFoundFwd && lsqProtectionMode > 0) {
+        unsigned extraScans = (lsqProtectionMode == 1) ? 1 : 9;
+        stats.lsqProtOverheadCycles += extraScans;
     }
 
     // If there's no forwarding case, then go access memory
