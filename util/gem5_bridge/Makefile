@@ -6,7 +6,7 @@ obj-m += $(DRIVER).o
 
 else
 PWD         ?= $(shell pwd)
-KVERSION    ?= $(shell uname -r)
+KVERSION    ?= 5.15.0-168-generic
 KMAKEDIR    ?= /lib/modules/$(KVERSION)/build
 MODLOADCONF ?= /etc/modules-load.d/$(GROUP).conf
 

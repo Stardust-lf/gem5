@@ -40,6 +40,7 @@
 #include "debug/MMU.hh"
 #include "mem/page_table.hh"
 #include "sim/se_workload.hh"
+#include "sim/serialize.hh"
 #include "sim/system.hh"
 
 namespace gem5
@@ -281,18 +282,26 @@ public:
     serialize(CheckpointOut &cp) const override
     {
         EmulationPageTable::serialize(cp);
-        /** Since, the page table is stored in system memory
-         * which is serialized separately, we will serialize
-         * just the base pointer
+        /**
+         * Since the page table is stored in system memory which is
+         * serialized separately, we only serialize the base pointer.
+         * Use a dedicated sub-section so the key lands in the correct
+         * INI section (not inside the last ptable Entry sub-section).
          */
-        paramOut(cp, "ptable.pointer", _basePtr);
+        {
+            ScopedCheckpointSection sec(cp, "multi_level_ptable");
+            paramOut(cp, "basePtr", _basePtr);
+        }
     }
 
     void
     unserialize(CheckpointIn &cp) override
     {
         EmulationPageTable::unserialize(cp);
-        paramIn(cp, "ptable.pointer", _basePtr);
+        {
+            ScopedCheckpointSection sec(cp, "multi_level_ptable");
+            paramIn(cp, "basePtr", _basePtr);
+        }
     }
 };
 
