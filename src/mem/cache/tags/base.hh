@@ -49,6 +49,7 @@
 #include <cassert>
 #include <cstdint>
 #include <functional>
+#include <random>
 #include <string>
 
 #include "base/callback.hh"
@@ -98,6 +99,22 @@ class BaseTags : public ClockedObject
     const unsigned warmupBound;
     /** Marked true when the cache is warmed up. */
     bool warmedUp;
+
+    /** Tag fault injection (deterministic per-entry: stuck-at fault model) */
+    double tagFaultRate;
+    unsigned tagProtectionMode;  // 0=none, 1=Ours-2, 2=Ours-10
+    bool tagWriteThroughMode;    // write-through perf mode
+    int tagBits;
+    uint64_t tagFaultSeed;       // stored seed for deterministic per-entry RNG
+
+    /**
+     * Communication from findBlock() to accessBlock():
+     * When write-through mode detects an unrecovered false miss on a
+     * clean block, findBlock still returns the block (to avoid nullptr
+     * issues in other callers), but sets this pointer so accessBlock
+     * can invalidate it and return nullptr → real L2 miss → L3 access.
+     */
+    mutable CacheBlk* pendingFalseMissBlk = nullptr;
 
     /** the number of blocks in the cache */
     const unsigned numBlocks;
@@ -158,7 +175,16 @@ class BaseTags : public ClockedObject
         statistics::Scalar tagAccesses;
         /** Number of data blocks consulted over all accesses. */
         statistics::Scalar dataAccesses;
-    } stats;
+
+        /** Tag fault injection statistics */
+        statistics::Scalar tagTotalComparisons;
+        statistics::Scalar tagFaultInjections;
+        statistics::Scalar tagFalseMisses;
+        statistics::Scalar tagDirtyFalseMisses;
+        statistics::Scalar tagFalseHits;
+        statistics::Scalar tagRecoveredMisses;
+        statistics::Scalar tagDirtyUnrecoveredMisses;
+    } mutable stats;
 
   public:
     PARAMS(BaseTags);
@@ -168,6 +194,9 @@ class BaseTags : public ClockedObject
      * Destructor.
      */
     virtual ~BaseTags() {}
+
+    /** Set tag fault rate at runtime (for enabling after KVM warmup). */
+    void setTagFaultRate(double rate) { tagFaultRate = rate; }
 
     /**
      * Initialize blocks. Must be overriden by every subclass that uses

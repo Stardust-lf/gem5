@@ -47,6 +47,7 @@
 
 #include <cassert>
 
+#include "base/intmath.hh"
 #include "base/types.hh"
 #include "mem/cache/replacement_policies/replaceable_entry.hh"
 #include "mem/cache/tags/indexing_policies/base.hh"
@@ -69,6 +70,18 @@ BaseTags::BaseTags(const Params &p)
       dataBlks(new uint8_t[p.size]), // Allocate data storage in one big chunk
       stats(*this)
 {
+    // Tag fault injection initialization (deterministic per-entry stuck-at model)
+    tagFaultRate = p.tag_fault_rate;
+    tagProtectionMode = p.tag_protection_mode;
+    tagWriteThroughMode = p.tag_write_through;
+    tagFaultSeed = p.tag_fault_seed;
+
+    // Compute number of tag bits from indexing policy
+    // Use 48-bit PA (x86_64), not 64-bit Addr, to avoid injecting faults
+    // on upper bits that are always zero in real addresses.
+    Addr maxTag = indexingPolicy->extractTag(mask(48));
+    tagBits = (maxTag > 0) ? (floorLog2(maxTag) + 1) : 31;
+
     registerExitCallback([this]() { cleanupRefs(); });
 }
 
@@ -85,16 +98,146 @@ BaseTags::findBlock(const CacheBlk::KeyType &key) const
     const std::vector<ReplaceableEntry*> entries =
         indexingPolicy->getPossibleEntries(key);
 
-    // Search for block
-    for (const auto& location : entries) {
-        CacheBlk* blk = static_cast<CacheBlk*>(location);
-        if (blk->match(key)) {
-            return blk;
+    // Fast path: no fault injection
+    if (tagFaultRate <= 0) {
+        for (const auto& location : entries) {
+            CacheBlk* blk = static_cast<CacheBlk*>(location);
+            if (blk->match(key)) {
+                return blk;
+            }
         }
+        return nullptr;
     }
 
-    // Did not find block
-    return nullptr;
+    // Fault injection path
+    assert(indexingPolicy);
+    const Addr queryTag = indexingPolicy->extractTag(key.address);
+
+    CacheBlk* trueHitBlk = nullptr;   // ground-truth match
+    CacheBlk* faultedHitBlk = nullptr; // match after corruption
+    bool falseMissOccurred = false;
+
+    for (const auto& location : entries) {
+        CacheBlk* blk = static_cast<CacheBlk*>(location);
+        if (!blk->isValid())
+            continue;
+
+        const Addr storedTag = blk->getTag();
+        const bool isSecureMatch = (blk->isSecure() == key.secure);
+        const bool trueMatch = (storedTag == queryTag) && isSecureMatch;
+
+        // Deterministic per-entry stuck-at fault: same block always gets
+        // same corruption pattern (consistent across multiple findBlock calls).
+        // Use hash(set, way, seed) as per-entry RNG seed.
+        const uint64_t entrySeed = tagFaultSeed
+            ^ (uint64_t(blk->getSet()) * 0x9e3779b97f4a7c15ULL)
+            ^ (uint64_t(blk->getWay()) * 0x517cc1b727220a95ULL);
+        std::mt19937_64 entryRng(entrySeed);
+        std::uniform_real_distribution<double> dist(0.0, 1.0);
+
+        Addr corruptedTag = storedTag;
+        int nFlipped = 0;
+        int flips01 = 0;  // 0->1 flips
+        int flips10 = 0;  // 1->0 flips
+        for (int bit = 0; bit < tagBits; ++bit) {
+            if (dist(entryRng) < tagFaultRate) {
+                corruptedTag ^= (Addr(1) << bit);
+                ++nFlipped;
+                if ((storedTag >> bit) & 1)
+                    ++flips10;  // was 1, now 0
+                else
+                    ++flips01;  // was 0, now 1
+            }
+        }
+
+        stats.tagTotalComparisons++;
+        if (nFlipped > 0)
+            stats.tagFaultInjections++;
+
+        const bool faultedMatch = (corruptedTag == queryTag) && isSecureMatch;
+
+        if (trueMatch)
+            trueHitBlk = blk;
+
+        // Classify fault outcomes.
+        // False hits are always discarded: we injected the faults so we have
+        // ground truth (trueMatch). In real hardware, data-level ECC would
+        // catch the wrong block. So only false misses matter.
+        if (trueMatch && faultedMatch) {
+            // Normal hit: no effective corruption on this entry
+            faultedHitBlk = blk;
+        } else if (trueMatch && !faultedMatch) {
+            // FALSE MISS: the only fault type our protection addresses.
+            stats.tagFalseMisses++;
+            if (blk->isSet(CacheBlk::DirtyBit))
+                stats.tagDirtyFalseMisses++;
+
+            if (tagProtectionMode > 0) {
+                // Try recovery using balanced encoding recall rates
+                bool recovered = false;
+                bool isUnidirectional = (flips01 == 0 || flips10 == 0);
+                if (isUnidirectional || nFlipped == 1) {
+                    recovered = true;
+                } else {
+                    double recallRate = 0.0;
+                    if (tagProtectionMode == 1) {  // Ours-2
+                        if (nFlipped == 2) recallRate = 0.7451;
+                        else if (nFlipped == 3) recallRate = 0.6186;
+                        else if (nFlipped == 4) recallRate = 0.5566;
+                        else recallRate = 0.50;
+                    } else if (tagProtectionMode == 2) {  // Ours-10
+                        if (nFlipped == 2) recallRate = 1.0;
+                        else if (nFlipped == 3) recallRate = 0.7555;
+                        else if (nFlipped == 4) recallRate = 0.6132;
+                        else recallRate = 0.50;
+                    }
+                    recovered = (dist(entryRng) < recallRate);
+                }
+                if (recovered) {
+                    stats.tagRecoveredMisses++;
+                    falseMissOccurred = false;
+                } else {
+                    falseMissOccurred = true;
+                    if (blk->isSet(CacheBlk::DirtyBit))
+                        stats.tagDirtyUnrecoveredMisses++;
+                }
+            } else {
+                // Baseline: no protection, all dirty false misses are SDC
+                falseMissOccurred = true;
+                if (blk->isSet(CacheBlk::DirtyBit))
+                    stats.tagDirtyUnrecoveredMisses++;
+            }
+        } else if (!trueMatch && faultedMatch) {
+            // FALSE HIT: we know ground truth → discard (as ECC would).
+            stats.tagFalseHits++;
+            // faultedHitBlk intentionally NOT set.
+        }
+        // else: !trueMatch && !faultedMatch — correct non-match, skip
+    }
+
+    // Reset pending invalidation flag
+    pendingFalseMissBlk = nullptr;
+
+    // Protection recovered the false miss → return correct block
+    if (trueHitBlk && tagProtectionMode > 0 && !falseMissOccurred) {
+        return trueHitBlk;
+    }
+
+    // Write-through / performance mode:
+    // Unrecovered false miss on clean block → signal accessBlock to
+    // invalidate and return nullptr (real L2 miss → L3 hit).
+    // Dirty block → return trueHitBlk (protect from SDC).
+    if (tagWriteThroughMode && trueHitBlk && falseMissOccurred) {
+        if (!trueHitBlk->isSet(CacheBlk::DirtyBit)) {
+            // Clean: accessBlock will invalidate → real miss → L3
+            pendingFalseMissBlk = trueHitBlk;
+        }
+        return trueHitBlk;
+    }
+
+    // MTTF (write-back) mode: unrecovered false miss → nullptr.
+    // Cache treats as miss → MSHR → eviction assertion / SDC.
+    return faultedHitBlk;
 }
 
 void
@@ -256,7 +399,22 @@ BaseTags::BaseTagStats::BaseTagStats(BaseTags &_tags)
     ADD_STAT(tagAccesses, statistics::units::Count::get(),
              "Number of tag accesses"),
     ADD_STAT(dataAccesses, statistics::units::Count::get(),
-             "Number of data accesses")
+             "Number of data accesses"),
+
+    ADD_STAT(tagTotalComparisons, statistics::units::Count::get(),
+             "Total valid tag comparisons with fault injection"),
+    ADD_STAT(tagFaultInjections, statistics::units::Count::get(),
+             "Tag comparisons where >= 1 bit was flipped"),
+    ADD_STAT(tagFalseMisses, statistics::units::Count::get(),
+             "True hits that became misses due to tag corruption"),
+    ADD_STAT(tagDirtyFalseMisses, statistics::units::Count::get(),
+             "Dirty-line false misses (potential SDC)"),
+    ADD_STAT(tagFalseHits, statistics::units::Count::get(),
+             "Wrong blocks matched due to tag corruption (discarded by ECC)"),
+    ADD_STAT(tagRecoveredMisses, statistics::units::Count::get(),
+             "False misses recovered by protection scheme"),
+    ADD_STAT(tagDirtyUnrecoveredMisses, statistics::units::Count::get(),
+             "Dirty false misses NOT recovered — actual SDC events")
 {
 }
 

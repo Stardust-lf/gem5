@@ -128,6 +128,16 @@ class BaseSetAssoc : public BaseTags
     {
         CacheBlk *blk = findBlock({pkt->getAddr(), pkt->isSecure()});
 
+        // Write-through performance mode: if findBlock flagged a clean
+        // unrecovered false miss, invalidate the block so the cache
+        // controller handles it as a real miss (→ L3 access).
+        if (pendingFalseMissBlk && blk == pendingFalseMissBlk) {
+            invalidate(pendingFalseMissBlk);
+            pendingFalseMissBlk = nullptr;
+            blk = nullptr;
+        }
+        pendingFalseMissBlk = nullptr;
+
         // Access all tags in parallel, hence one in each way.  The data side
         // either accesses all blocks in parallel, or one block sequentially on
         // a hit.  Sequential access with a miss doesn't access data.

@@ -39,6 +39,7 @@ from m5.objects.PartitioningPolicies import PartitionManager
 from m5.params import *
 from m5.proxy import *
 from m5.SimObject import SimObject
+from m5.util.pybind import PyBindMethod
 
 
 class TaggedIndexingPolicy(SimObject):
@@ -69,6 +70,10 @@ class BaseTags(ClockedObject):
     abstract = True
     cxx_header = "mem/cache/tags/base.hh"
     cxx_class = "gem5::BaseTags"
+
+    cxx_exports = [
+        PyBindMethod("setTagFaultRate"),
+    ]
 
     # Get system to which it belongs
     system = Param.System(Parent.any, "System we belong to")
@@ -108,6 +113,16 @@ class BaseTags(ClockedObject):
     entry_size = Param.Int(
         Parent.cache_line_size, "Indexing entry size in bytes"
     )
+
+    # Tag fault injection parameters
+    tag_fault_rate = Param.Float(0.0,
+        "Per-bit flip probability in tag comparison")
+    tag_fault_seed = Param.Unsigned(42,
+        "RNG seed for tag fault injection")
+    tag_protection_mode = Param.Unsigned(0,
+        "Tag protection: 0=none, 1=Ours-2 (2-mask), 2=Ours-10 (10-mask)")
+    tag_write_through = Param.Bool(False,
+        "Model write-through L2: dirty false misses return hit (no SDC)")
 
 
 class BaseSetAssoc(BaseTags):
